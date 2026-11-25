@@ -4,6 +4,7 @@ import os
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
+import re
 from typing import List, Optional, Tuple
 
 import cv2

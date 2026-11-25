@@ -654,29 +654,87 @@ def to_screen_pixels(
 
 
 class KalmanFilter2D:
-    def __init__(self):
+    def __init__(
+        self,
+        process_noise: float = 25.0,
+        measurement_noise: float = 20.0,
+        hover_boost: float = 4.0,
+        max_jump_px: float = 350.0,
+    ):
+        """
+        Args:
+            process_noise: Acceleration variance (higher = faster response, less smoothing).
+            measurement_noise: Pixel jitter variance (higher = smoother, more lag).
+            hover_boost: Multiplier on measurement_noise when hand is nearly stationary.
+            max_jump_px: Single-frame jump threshold to guard against tracking glitches.
+        """
+        self.process_noise = float(process_noise)
+        self.measurement_noise = float(measurement_noise)
+        self.hover_boost = float(hover_boost)
+        self.max_jump_px = float(max_jump_px)
+
         self.filter = cv2.KalmanFilter(4, 2)
         self.filter.measurementMatrix = np.array(
             [[1, 0, 0, 0], [0, 1, 0, 0]], dtype=np.float32
         )
-        self.filter.transitionMatrix = np.eye(4, dtype=np.float32)
-        self.filter.processNoiseCov = np.eye(4, dtype=np.float32) * 0.03
-        self.filter.measurementNoiseCov = np.eye(2, dtype=np.float32) * 0.5
         self.initialized = False
         self._last_update_time: Optional[float] = None
+        self._glitch_count = 0
+        self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         zero_state = np.zeros((4, 1), dtype=np.float32)
-        initial_covariance = np.eye(4, dtype=np.float32)
+        initial_covariance = np.eye(4, dtype=np.float32) * 10.0
         self.filter.statePre = zero_state.copy()
         self.filter.statePost = zero_state.copy()
         self.filter.errorCovPre = initial_covariance.copy()
         self.filter.errorCovPost = initial_covariance.copy()
+        self.filter.transitionMatrix = np.eye(4, dtype=np.float32)
+        self.filter.processNoiseCov = np.eye(4, dtype=np.float32) * self.process_noise
+        self.filter.measurementNoiseCov = (
+            np.eye(2, dtype=np.float32) * self.measurement_noise
+        )
         self.initialized = False
         self._last_update_time = None
+        self._glitch_count = 0
+
+    def _update_matrices(self, dt: float) -> None:
+        self.filter.transitionMatrix = np.array(
+            [
+                [1.0, 0.0, dt, 0.0],
+                [0.0, 1.0, 0.0, dt],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float32,
+        )
+
+        # Discrete constant-velocity kinematic process noise Q(dt)
+        dt2 = dt * dt
+        dt3 = dt2 * dt
+        dt4 = dt2 * dt2
+        q = self.process_noise
+        self.filter.processNoiseCov = np.array(
+            [
+                [0.25 * dt4 * q, 0.0, 0.5 * dt3 * q, 0.0],
+                [0.0, 0.25 * dt4 * q, 0.0, 0.5 * dt3 * q],
+                [0.5 * dt3 * q, 0.0, dt2 * q, 0.0],
+                [0.0, 0.5 * dt3 * q, 0.0, dt2 * q],
+            ],
+            dtype=np.float32,
+        )
+
+        # Increase measurement trust penalty when velocity is low to eliminate hover jitter
+        vx = float(self.filter.statePost[2, 0])
+        vy = float(self.filter.statePost[3, 0])
+        speed = float(np.hypot(vx, vy))
+        # Smoothly transitions from hover_boost (at 0 px/s) down to 1.0 (above ~400 px/s)
+        scale = 1.0 + (self.hover_boost - 1.0) * np.exp(-speed / 150.0)
+        self.filter.measurementNoiseCov = (
+            np.eye(2, dtype=np.float32) * (self.measurement_noise * scale)
+        )
 
     def update(self, x: float, y: float) -> Tuple[int, int]:
-        measurement = np.array([[x], [y]], dtype=np.float32)
         if not self.initialized:
             state = np.array([[x], [y], [0.0], [0.0]], dtype=np.float32)
             self.filter.statePre = state.copy()
@@ -687,12 +745,19 @@ class KalmanFilter2D:
 
         now = time.perf_counter()
         dt = min(0.25, max(0.001, now - (self._last_update_time or now)))
-        self.filter.transitionMatrix = np.array(
-            [[1, 0, dt, 0], [0, 1, 0, dt], [0, 0, 1, 0], [0, 0, 0, 1]],
-            dtype=np.float32,
-        )
         self._last_update_time = now
+
+        # Guard against single-frame tracking teleports
+        cur_x = float(self.filter.statePost[0, 0])
+        cur_y = float(self.filter.statePost[1, 0])
+        if np.hypot(x - cur_x, y - cur_y) > self.max_jump_px and self._glitch_count < 2:
+            self._glitch_count += 1
+            return round(cur_x), round(cur_y)
+        self._glitch_count = 0
+
+        self._update_matrices(dt)
         self.filter.predict()
+        measurement = np.array([[x], [y]], dtype=np.float32)
         corrected = self.filter.correct(measurement)
         return round(float(corrected[0, 0])), round(float(corrected[1, 0]))
 
@@ -953,8 +1018,7 @@ class VirtualPointerWindow(QMainWindow):
             settings=self.cam_settings,
             left_idx=self._selected_left_idx(),
             right_idx=self._selected_right_idx(),
-            on_scan_complete=self._scan_bridge.cameras_scanned.emit,
-            poll_interval_sec=0.015,
+            on_scan_complete=self._scan_bridge.cameras_scanned.emit
         )
 
         QTimer.singleShot(250, self._request_camera_scan)

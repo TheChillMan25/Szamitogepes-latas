@@ -1,16 +1,25 @@
+import os
+
+# Must be set before cv2 is imported anywhere in the process
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
+
 import glob
 import re
 import sys
 import threading
 import time
 import warnings
-from typing import Callable, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
-MAX_CONSECUTIVE_FAILURES_BEFORE_REOPEN = 5
-RECONNECT_BACKOFF_SEC = 0.6
+STARTUP_GRACE_SEC = 2.5
+MAX_CONSECUTIVE_FAILURES_BEFORE_REOPEN = 30
+MAX_FAIL_DURATION_SEC = 1.5
+INITIAL_RECONNECT_BACKOFF_SEC = 1.5
+MAX_RECONNECT_BACKOFF_SEC = 5.0
 DEFAULT_CAPTURE_TIMEOUT_SEC = 2.0
 MAX_FRAME_AGE_SEC = 0.3
 MAX_STEREO_FRAME_SKEW_SEC = 0.025
@@ -25,76 +34,25 @@ def _safe_release(cap: Optional[cv2.VideoCapture]) -> None:
         pass
 
 
-def _windows_backends() -> List[int]:
-    backends: List[int] = []
-    for name in ("CAP_DSHOW", "CAP_MSMF"):
-        if hasattr(cv2, name):
-            backends.append(getattr(cv2, name))
-    return backends
+def _decode_fourcc(val: float) -> str:
+    code = int(val)
+    if code <= 0:
+        return "UNKNOWN"
+    chars = [chr((code >> (8 * i)) & 0xFF) for i in range(4)]
+    return "".join(c if 32 <= ord(c) <= 126 else "?" for c in chars)
 
 
-def _open_capture_with_backend(
-    idx: int, backend: Optional[int], timeout_sec: Optional[float] = None
-) -> Optional[cv2.VideoCapture]:
-    params: List[int] = []
-    if timeout_sec is not None:
-        timeout_ms = max(100, int(timeout_sec * 1000))
-        if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
-            params.extend([cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, timeout_ms])
-        if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
-            params.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, timeout_ms])
-
-    try:
-        if backend is not None and params:
-            cap = cv2.VideoCapture(idx, backend, params)
-        elif backend is not None:
-            cap = cv2.VideoCapture(idx, backend)
-        elif params:
-            cap = cv2.VideoCapture(idx, params)
-        else:
-            cap = cv2.VideoCapture(idx)
-    except Exception:
-        return None
-
-    if cap is None:
-        return None
-    if not cap.isOpened():
-        _safe_release(cap)
-        return None
-    return cap
-
-
-def open_capture(idx: int, timeout_sec: Optional[float] = None) -> Optional[cv2.VideoCapture]:
-    if timeout_sec is None:
-        timeout_sec = DEFAULT_CAPTURE_TIMEOUT_SEC
-
-    if sys.platform.startswith("win"):
-        for backend in _windows_backends():
-            cap = _open_capture_with_backend(idx, backend, timeout_sec=timeout_sec)
-            if cap is not None:
-                return cap
-            cap = _open_capture_with_backend(idx, backend)
-            if cap is not None:
-                return cap
-        return None
-
-    backend = getattr(cv2, "CAP_V4L2", None) if hasattr(cv2, "CAP_V4L2") else None
-    cap = _open_capture_with_backend(idx, backend, timeout_sec=timeout_sec)
-    if cap is None:
-        cap = _open_capture_with_backend(idx, backend)
-    return cap
-
-
-def _apply_auto_exposure(cap: cv2.VideoCapture, enabled: bool) -> None:
-    if not hasattr(cv2, "CAP_PROP_AUTO_EXPOSURE"):
-        return
-    primary_val = 3 if enabled else 1
-    fallback_val = 0.75 if enabled else 0.25
-    try:
-        if not cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, primary_val):
-            cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, fallback_val)
-    except Exception:
-        pass
+def _get_backend_id(backend_name: Optional[str]) -> Optional[int]:
+    if not backend_name or str(backend_name).upper() in ("AUTO", "CAP_ANY"):
+        return (
+            getattr(cv2, "CAP_MSMF", None)
+            if sys.platform.startswith("win")
+            else getattr(cv2, "CAP_V4L2", None)
+        )
+    name = str(backend_name).upper()
+    if not name.startswith("CAP_"):
+        name = f"CAP_{name}"
+    return getattr(cv2, name, None)
 
 
 def parse_resolution(res_str: str) -> Tuple[int, int]:
@@ -107,7 +65,40 @@ def parse_resolution(res_str: str) -> Tuple[int, int]:
     return 1280, 720
 
 
-def apply_camera_settings(cap: Optional[cv2.VideoCapture], settings: dict) -> None:
+def open_capture(
+    idx: int,
+    timeout_sec: Optional[float] = None,
+    settings: Optional[dict] = None,
+) -> Optional[cv2.VideoCapture]:
+    """Opens a camera directly with MSMF on Windows without redundant CAP_ANY fallback delays."""
+    if idx is None or int(idx) < 0:
+        return None
+
+    preferred_backend = settings.get("backend") if settings else None
+    backend_id = _get_backend_id(preferred_backend)
+
+    cap: Optional[cv2.VideoCapture] = None
+    try:
+        if backend_id is not None:
+            cap = cv2.VideoCapture(int(idx), backend_id)
+        else:
+            cap = cv2.VideoCapture(int(idx))
+    except Exception:
+        cap = None
+
+    if cap is not None and cap.isOpened():
+        return cap
+
+    _safe_release(cap)
+    return None
+
+
+def apply_camera_settings(
+    cap: Optional[cv2.VideoCapture],
+    settings: dict,
+    cam_idx: Optional[int] = None,
+) -> None:
+    """Applies stream format and exposure settings in the exact sequence used by cam.py."""
     if cap is None:
         return
     try:
@@ -118,31 +109,59 @@ def apply_camera_settings(cap: Optional[cv2.VideoCapture], settings: dict) -> No
 
     width, height = parse_resolution(settings.get("resolution", "1280x720"))
     fps = int(settings.get("fps", 30))
+    fourcc_str = str(settings.get("fourcc", "MJPG")).upper()
+    auto_exp = bool(settings.get("auto_exposure", False))
+    exposure = int(settings.get("exposure", -6))
 
     try:
         if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+
+        if fourcc_str != "DEFAULT":
+            fourcc_code = cv2.VideoWriter_fourcc(*fourcc_str)
+            cap.set(cv2.CAP_PROP_FOURCC, fourcc_code)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            cap.set(cv2.CAP_PROP_FOURCC, fourcc_code)
+        else:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+
         cap.set(cv2.CAP_PROP_FPS, fps)
-        if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
-            cap.set(
-                cv2.CAP_PROP_READ_TIMEOUT_MSEC,
-                int(DEFAULT_CAPTURE_TIMEOUT_SEC * 1000),
-            )
 
-        autofocus = bool(settings.get("autofocus", False))
-        cap.set(cv2.CAP_PROP_AUTOFOCUS, 1 if autofocus else 0)
-        if not autofocus:
-            cap.set(cv2.CAP_PROP_FOCUS, int(settings.get("focus", 0)))
+        if hasattr(cv2, "CAP_PROP_AUTO_EXPOSURE"):
+            ae_vals = (1, 3, 0.75) if auto_exp else (0, 1, 0.25)
+            for v in ae_vals:
+                if cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, v):
+                    break
 
-        auto_exposure = bool(settings.get("auto_exposure", True))
-        _apply_auto_exposure(cap, auto_exposure)
-        if not auto_exposure:
-            cap.set(cv2.CAP_PROP_EXPOSURE, float(settings.get("exposure", -6)))
+        if not auto_exp:
+            exp_val = float(exposure)
+            if not sys.platform.startswith("win") and exp_val < 0:
+                exp_val = max(1.0, round((2.0 ** exp_val) * 10000.0))
+            cap.set(cv2.CAP_PROP_EXPOSURE, exp_val)
 
-        cap.set(cv2.CAP_PROP_BRIGHTNESS, float(settings.get("brightness", 128)))
-        cap.set(cv2.CAP_PROP_CONTRAST, float(settings.get("contrast", 128)))
+        if "autofocus" in settings:
+            autofocus = bool(settings["autofocus"])
+            cap.set(cv2.CAP_PROP_AUTOFOCUS, 1 if autofocus else 0)
+            if not autofocus and "focus" in settings:
+                cap.set(cv2.CAP_PROP_FOCUS, int(settings["focus"]))
+        if "brightness" in settings:
+            cap.set(cv2.CAP_PROP_BRIGHTNESS, float(settings["brightness"]))
+        if "contrast" in settings:
+            cap.set(cv2.CAP_PROP_CONTRAST, float(settings["contrast"]))
+
+        actual_backend = cap.getBackendName() if hasattr(cap, "getBackendName") else "?"
+        actual_fourcc = _decode_fourcc(cap.get(cv2.CAP_PROP_FOURCC))
+        actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        driver_fps = cap.get(cv2.CAP_PROP_FPS)
+        label = f"Cam #{cam_idx}" if cam_idx is not None else "Cam"
+        print(
+            f"{label} | Backend: {actual_backend} | FOURCC: {actual_fourcc} | "
+            f"Res: {actual_w}x{actual_h} | Driver FPS: {driver_fps:.1f}",
+            flush=True,
+        )
     except Exception:
         pass
 
@@ -163,39 +182,47 @@ def list_video_device_indices(max_devices: int = 8) -> List[int]:
 
 
 def probe_single_camera(idx: int, timeout_sec: float = 1.2) -> Optional[int]:
-    result: List[Optional[int]] = [None]
-
-    def _worker():
-        cap = open_capture(idx, timeout_sec=timeout_sec)
-        if cap is None:
-            return
-        try:
+    """Probes a single camera index quickly without spawning extra threads."""
+    cap = open_capture(idx, timeout_sec=timeout_sec)
+    if cap is None:
+        return None
+    try:
+        deadline = time.perf_counter() + min(0.5, max(0.15, timeout_sec))
+        while time.perf_counter() < deadline:
             ret, frame = cap.read()
             if ret and frame is not None and frame.size > 0:
-                result[0] = idx
-        except Exception:
-            pass
-        finally:
-            _safe_release(cap)
-
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    t.join(timeout=timeout_sec + 0.25)
-    return result[0]
+                return idx
+            time.sleep(0.01)
+    except Exception:
+        pass
+    finally:
+        _safe_release(cap)
+    return None
 
 
 def scan_available_cameras(max_devices: int = 8) -> List[int]:
+    """Scans contiguous MSMF camera indices and stops early once empty slots are reached."""
     candidates = list_video_device_indices(max_devices)
     available: List[int] = []
+    consecutive_misses = 0
+
     for idx in candidates:
-        found = probe_single_camera(idx, timeout_sec=1.2)
+        found = probe_single_camera(idx, timeout_sec=0.8)
         if found is not None:
             available.append(found)
+            consecutive_misses = 0
+        else:
+            consecutive_misses += 1
+            # Windows MSMF enumerates capture devices contiguously from 0;
+            # stop once past index 3 after 2 consecutive empty indices.
+            if sys.platform.startswith("win") and idx >= 3 and consecutive_misses >= 2:
+                break
+
     return available if available else candidates[:2]
 
 
 class SingleThreadStereoCapture:
-    """Owns open/read/release exclusively inside _capture_loop and serializes scans."""
+    """Stereo capture manager with startup warmup grace and time-gated reconnects."""
 
     def __init__(
         self,
@@ -203,7 +230,7 @@ class SingleThreadStereoCapture:
         left_idx: int,
         right_idx: int,
         on_scan_complete: Optional[Callable[[List[int]], None]] = None,
-        poll_interval_sec: float = 0.015,
+        poll_interval_sec: float = 0.001,
     ):
         self._state_lock = threading.Lock()
         self._io_lock = threading.Lock()
@@ -226,17 +253,31 @@ class SingleThreadStereoCapture:
         self._right_timestamp: Optional[float] = None
         self._left_online = False
         self._right_online = False
-        self._fps_left = 0.0
-        self._fps_right = 0.0
-        self._last_left_time = time.perf_counter()
-        self._last_right_time = time.perf_counter()
+
+        self._left_timestamps: Deque[float] = deque()
+        self._right_timestamps: Deque[float] = deque()
+        self._left_opened_at = 0.0
+        self._right_opened_at = 0.0
+        self._left_has_streamed = False
+        self._right_has_streamed = False
         self._left_fail_count = 0
         self._right_fail_count = 0
+        self._left_first_fail_time: Optional[float] = None
+        self._right_first_fail_time: Optional[float] = None
         self._last_left_reconnect_try = 0.0
         self._last_right_reconnect_try = 0.0
+        self._left_backoff_sec = INITIAL_RECONNECT_BACKOFF_SEC
+        self._right_backoff_sec = INITIAL_RECONNECT_BACKOFF_SEC
 
         self._thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _compute_fps(timestamps: Deque[float]) -> float:
+        if len(timestamps) < 2:
+            return 0.0
+        span = timestamps[-1] - timestamps[0]
+        return (len(timestamps) - 1) / span if span > 0.0 else 0.0
 
     def set_indices(self, left_idx: int, right_idx: int) -> None:
         with self._state_lock:
@@ -247,13 +288,26 @@ class SingleThreadStereoCapture:
             self._latest_right = None
             self._left_timestamp = None
             self._right_timestamp = None
+            self._left_timestamps.clear()
+            self._right_timestamps.clear()
             self._left_online = False
             self._right_online = False
+            self._left_backoff_sec = INITIAL_RECONNECT_BACKOFF_SEC
+            self._right_backoff_sec = INITIAL_RECONNECT_BACKOFF_SEC
 
     def update_settings(self, settings: dict) -> None:
+        stream_keys = ("resolution", "fps", "fourcc", "backend")
         with self._state_lock:
+            needs_reopen = any(
+                settings.get(k) != self._settings.get(k)
+                for k in stream_keys
+                if k in settings or k in self._settings
+            )
             self._settings = dict(settings)
-            self._props_dirty = True
+            if needs_reopen:
+                self._reopen_requested = True
+            else:
+                self._props_dirty = True
 
     def request_scan(self) -> None:
         with self._state_lock:
@@ -280,8 +334,8 @@ class SingleThreadStereoCapture:
                 "right_timestamp": self._right_timestamp,
                 "left_online": self._left_online,
                 "right_online": self._right_online,
-                "fps_left": self._fps_left,
-                "fps_right": self._fps_right,
+                "fps_left": self._compute_fps(self._left_timestamps),
+                "fps_right": self._compute_fps(self._right_timestamps),
                 "left_idx": self._left_idx,
                 "right_idx": self._right_idx,
             }
@@ -339,18 +393,16 @@ class SingleThreadStereoCapture:
             self._left_online = False
             self._right_online = False
 
+    def _open_single_unlocked(self, cam_idx: int, settings: dict) -> Optional[cv2.VideoCapture]:
+        cap = open_capture(cam_idx, settings=settings)
+        if cap is not None:
+            apply_camera_settings(cap, settings, cam_idx=cam_idx)
+        return cap
+
     def _open_both_unlocked(self, left_idx: int, right_idx: int, settings: dict) -> None:
         self._close_both_unlocked()
-        cap_l = open_capture(left_idx)
-        if cap_l is not None:
-            apply_camera_settings(cap_l, settings)
-
-        if right_idx == left_idx:
-            cap_r = None
-        else:
-            cap_r = open_capture(right_idx)
-            if cap_r is not None:
-                apply_camera_settings(cap_r, settings)
+        cap_l = self._open_single_unlocked(left_idx, settings)
+        cap_r = None if right_idx == left_idx else self._open_single_unlocked(right_idx, settings)
 
         now = time.perf_counter()
         with self._state_lock:
@@ -358,14 +410,22 @@ class SingleThreadStereoCapture:
             self._cap_right = cap_r
             self._left_online = cap_l is not None
             self._right_online = cap_r is not None
+            self._left_opened_at = now
+            self._right_opened_at = now
+            self._left_has_streamed = False
+            self._right_has_streamed = False
             self._left_fail_count = 0
             self._right_fail_count = 0
-            self._last_left_time = now
-            self._last_right_time = now
+            self._left_first_fail_time = None
+            self._right_first_fail_time = None
+            self._last_left_reconnect_try = now
+            self._last_right_reconnect_try = now
             self._latest_left = None
             self._latest_right = None
             self._left_timestamp = None
             self._right_timestamp = None
+            self._left_timestamps.clear()
+            self._right_timestamps.clear()
 
     def _reopen_side_unlocked(self, side: str, cam_idx: int, settings: dict, now: float) -> None:
         is_left = side == "left"
@@ -374,14 +434,21 @@ class SingleThreadStereoCapture:
             if is_left:
                 self._cap_left = None
                 self._left_online = False
+                self._last_left_reconnect_try = now
+                self._left_backoff_sec = min(
+                    MAX_RECONNECT_BACKOFF_SEC, self._left_backoff_sec * 1.5
+                )
             else:
                 self._cap_right = None
                 self._right_online = False
+                self._last_right_reconnect_try = now
+                self._right_backoff_sec = min(
+                    MAX_RECONNECT_BACKOFF_SEC, self._right_backoff_sec * 1.5
+                )
 
         _safe_release(old_cap)
-        new_cap = open_capture(cam_idx)
-        if new_cap is not None:
-            apply_camera_settings(new_cap, settings)
+        new_cap = self._open_single_unlocked(cam_idx, settings)
+        opened_now = time.perf_counter()
 
         with self._state_lock:
             if not self._running:
@@ -390,35 +457,39 @@ class SingleThreadStereoCapture:
             if is_left:
                 self._cap_left = new_cap
                 self._left_online = new_cap is not None
+                self._left_opened_at = opened_now
+                self._left_has_streamed = False
                 self._left_fail_count = 0
+                self._left_first_fail_time = None
                 self._latest_left = None
                 self._left_timestamp = None
-                if new_cap is not None:
-                    self._last_left_time = now
+                self._left_timestamps.clear()
             else:
                 self._cap_right = new_cap
                 self._right_online = new_cap is not None
+                self._right_opened_at = opened_now
+                self._right_has_streamed = False
                 self._right_fail_count = 0
+                self._right_first_fail_time = None
                 self._latest_right = None
                 self._right_timestamp = None
-                if new_cap is not None:
-                    self._last_right_time = now
+                self._right_timestamps.clear()
 
-    def _poll_side_unlocked(self, side: str, cam_idx: int, settings: dict, now: float) -> None:
+    def _read_side_unlocked(self, side: str, cam_idx: int, settings: dict) -> bool:
         is_left = side == "left"
+        now = time.perf_counter()
+
         with self._state_lock:
             cap = self._cap_left if is_left else self._cap_right
-            last_try = self._last_left_reconnect_try if is_left else self._last_right_reconnect_try
+            last_try = (
+                self._last_left_reconnect_try if is_left else self._last_right_reconnect_try
+            )
+            backoff = self._left_backoff_sec if is_left else self._right_backoff_sec
 
         if cap is None:
-            if now - last_try >= RECONNECT_BACKOFF_SEC:
-                with self._state_lock:
-                    if is_left:
-                        self._last_left_reconnect_try = now
-                    else:
-                        self._last_right_reconnect_try = now
+            if now - last_try >= backoff:
                 self._reopen_side_unlocked(side, cam_idx, settings, now)
-            return
+            return False
 
         ret = False
         frame: Optional[np.ndarray] = None
@@ -427,131 +498,73 @@ class SingleThreadStereoCapture:
         except Exception:
             ret, frame = False, None
 
+        ts = time.perf_counter()
         if ret and frame is not None and frame.size > 0:
-            timestamp = time.perf_counter()
             with self._state_lock:
                 if is_left:
-                    dt = timestamp - self._last_left_time
-                    self._last_left_time = timestamp
                     self._latest_left = frame
-                    self._left_timestamp = timestamp
+                    self._left_timestamp = ts
                     self._left_online = True
+                    self._left_has_streamed = True
                     self._left_fail_count = 0
-                    if dt > 0:
-                        self._fps_left = 0.85 * self._fps_left + 0.15 * (1.0 / dt)
+                    self._left_first_fail_time = None
+                    self._left_backoff_sec = INITIAL_RECONNECT_BACKOFF_SEC
+                    self._left_timestamps.append(ts)
+                    while self._left_timestamps and ts - self._left_timestamps[0] > 1.0:
+                        self._left_timestamps.popleft()
                 else:
-                    dt = timestamp - self._last_right_time
-                    self._last_right_time = timestamp
                     self._latest_right = frame
-                    self._right_timestamp = timestamp
+                    self._right_timestamp = ts
                     self._right_online = True
+                    self._right_has_streamed = True
                     self._right_fail_count = 0
-                    if dt > 0:
-                        self._fps_right = 0.85 * self._fps_right + 0.15 * (1.0 / dt)
-            return
+                    self._right_first_fail_time = None
+                    self._right_backoff_sec = INITIAL_RECONNECT_BACKOFF_SEC
+                    self._right_timestamps.append(ts)
+                    while self._right_timestamps and ts - self._right_timestamps[0] > 1.0:
+                        self._right_timestamps.popleft()
+            return True
 
+        should_reopen = False
         with self._state_lock:
+            opened_at = self._left_opened_at if is_left else self._right_opened_at
+            has_streamed = self._left_has_streamed if is_left else self._right_has_streamed
+
+            # Allow newly opened MSMF stream time to deliver its first frame
+            if not has_streamed and (ts - opened_at) < STARTUP_GRACE_SEC:
+                return False
+
             if is_left:
+                if self._left_first_fail_time is None:
+                    self._left_first_fail_time = ts
                 self._left_fail_count += 1
                 fails = self._left_fail_count
-                self._fps_left = 0.0
-                if fails >= MAX_CONSECUTIVE_FAILURES_BEFORE_REOPEN:
+                fail_span = ts - self._left_first_fail_time
+                if (
+                    fails >= MAX_CONSECUTIVE_FAILURES_BEFORE_REOPEN
+                    and fail_span >= MAX_FAIL_DURATION_SEC
+                ):
                     self._left_online = False
+                    self._left_timestamps.clear()
+                    should_reopen = (ts - last_try) >= backoff
             else:
+                if self._right_first_fail_time is None:
+                    self._right_first_fail_time = ts
                 self._right_fail_count += 1
                 fails = self._right_fail_count
-                self._fps_right = 0.0
-                if fails >= MAX_CONSECUTIVE_FAILURES_BEFORE_REOPEN:
+                fail_span = ts - self._right_first_fail_time
+                if (
+                    fails >= MAX_CONSECUTIVE_FAILURES_BEFORE_REOPEN
+                    and fail_span >= MAX_FAIL_DURATION_SEC
+                ):
                     self._right_online = False
+                    self._right_timestamps.clear()
+                    should_reopen = (ts - last_try) >= backoff
 
-        if fails >= MAX_CONSECUTIVE_FAILURES_BEFORE_REOPEN and (now - last_try >= RECONNECT_BACKOFF_SEC):
-            with self._state_lock:
-                if is_left:
-                    self._last_left_reconnect_try = now
-                else:
-                    self._last_right_reconnect_try = now
-            self._reopen_side_unlocked(side, cam_idx, settings, now)
+        if should_reopen:
+            self._reopen_side_unlocked(side, cam_idx, settings, ts)
 
-    def _poll_pair_unlocked(
-        self, left_idx: int, right_idx: int, settings: dict, now: float
-    ) -> None:
-        with self._state_lock:
-            cap_l = self._cap_left
-            cap_r = self._cap_right
-
-        if cap_l is None or cap_r is None:
-            self._poll_side_unlocked("left", left_idx, settings, now)
-            self._poll_side_unlocked("right", right_idx, settings, now)
-            return
-
-        try:
-            grabbed_l = cap_l.grab()
-            timestamp_l = time.perf_counter()
-        except Exception:
-            grabbed_l, timestamp_l = False, time.perf_counter()
-        try:
-            grabbed_r = cap_r.grab()
-            timestamp_r = time.perf_counter()
-        except Exception:
-            grabbed_r, timestamp_r = False, time.perf_counter()
-
-        frames: Dict[str, Tuple[bool, Optional[np.ndarray], float]] = {
-            "left": (False, None, timestamp_l),
-            "right": (False, None, timestamp_r),
-        }
-        for side, cap, grabbed, timestamp in (
-            ("left", cap_l, grabbed_l, timestamp_l),
-            ("right", cap_r, grabbed_r, timestamp_r),
-        ):
-            if grabbed:
-                try:
-                    ret, frame = cap.retrieve()
-                except Exception:
-                    ret, frame = False, None
-                if ret and frame is not None and frame.size > 0:
-                    frames[side] = (True, frame, timestamp)
-
-        for side, cam_idx in (("left", left_idx), ("right", right_idx)):
-            ok, frame, timestamp = frames[side]
-            is_left = side == "left"
-            if ok and frame is not None:
-                with self._state_lock:
-                    if is_left:
-                        dt = timestamp - self._last_left_time
-                        self._last_left_time = timestamp
-                        self._latest_left = frame
-                        self._left_timestamp = timestamp
-                        self._left_online = True
-                        self._left_fail_count = 0
-                        if dt > 0:
-                            self._fps_left = 0.85 * self._fps_left + 0.15 / dt
-                    else:
-                        dt = timestamp - self._last_right_time
-                        self._last_right_time = timestamp
-                        self._latest_right = frame
-                        self._right_timestamp = timestamp
-                        self._right_online = True
-                        self._right_fail_count = 0
-                        if dt > 0:
-                            self._fps_right = 0.85 * self._fps_right + 0.15 / dt
-                continue
-
-            with self._state_lock:
-                if is_left:
-                    self._left_fail_count += 1
-                    fails = self._left_fail_count
-                    self._fps_left = 0.0
-                    if fails >= MAX_CONSECUTIVE_FAILURES_BEFORE_REOPEN:
-                        self._left_online = False
-                else:
-                    self._right_fail_count += 1
-                    fails = self._right_fail_count
-                    self._fps_right = 0.0
-                    if fails >= MAX_CONSECUTIVE_FAILURES_BEFORE_REOPEN:
-                        self._right_online = False
-
-            if fails >= MAX_CONSECUTIVE_FAILURES_BEFORE_REOPEN:
-                self._reopen_side_unlocked(side, cam_idx, settings, now)
+        return False
 
     def _capture_loop(self) -> None:
         while True:
@@ -587,14 +600,18 @@ class SingleThreadStereoCapture:
                 elif props_dirty:
                     with self._state_lock:
                         cap_l, cap_r = self._cap_left, self._cap_right
-                    apply_camera_settings(cap_l, settings)
-                    if cap_r is not cap_l:
-                        apply_camera_settings(cap_r, settings)
+                    apply_camera_settings(cap_l, settings, cam_idx=left_idx)
+                    if cap_r is not None and cap_r is not cap_l:
+                        apply_camera_settings(cap_r, settings, cam_idx=right_idx)
 
-                now = time.perf_counter()
-                if right_idx == left_idx:
-                    self._poll_side_unlocked("left", left_idx, settings, now)
-                else:
-                    self._poll_pair_unlocked(left_idx, right_idx, settings, now)
+                got_l = self._read_side_unlocked("left", left_idx, settings)
+                got_r = (
+                    False
+                    if right_idx == left_idx
+                    else self._read_side_unlocked("right", right_idx, settings)
+                )
 
-            time.sleep(self._poll_interval_sec)
+            if not got_l and not got_r:
+                time.sleep(0.005)
+            elif self._poll_interval_sec > 0:
+                time.sleep(self._poll_interval_sec)
