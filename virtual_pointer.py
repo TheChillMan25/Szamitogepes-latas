@@ -1,6 +1,12 @@
+import os
+
+# Must run before cv2 is imported anywhere (MSMF hardware transforms stall camera open/negotiation)
+os.environ["OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"] = "0"
+
 import argparse
 import json
 import sys
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -40,7 +46,7 @@ HAND_LANDMARKER_MODEL_URL = (
 DEFAULT_CAMERA_SETTINGS = {
     "left_camera_index": 0,
     "right_camera_index": 1,
-    "resolution": "1280x720",
+    "resolution": "1280x860",
     "fps": 30,
     "focus": 0,
     "autofocus": False,
@@ -51,7 +57,7 @@ DEFAULT_CAMERA_SETTINGS = {
 }
 
 PREVIEW_FRAME_SIZE = (640, 360)
-MAX_TRACKING_WIDTH = 640
+MAX_TRACKING_WIDTH = 950
 
 
 @dataclass(frozen=True)
@@ -268,8 +274,14 @@ def project_3d_points_to_camera(
     return projected
 
 
-def _to_int_pt(pt_2d: np.ndarray) -> Tuple[int, int]:
-    return int(round(float(pt_2d[0]))), int(round(float(pt_2d[1])))
+def _to_int_pt(pt_2d: np.ndarray) -> Optional[Tuple[int, int]]:
+    fx = float(pt_2d[0])
+    fy = float(pt_2d[1])
+    if not (np.isfinite(fx) and np.isfinite(fy)):
+        return None
+    if abs(fx) > 1e6 or abs(fy) > 1e6:
+        return None
+    return int(round(fx)), int(round(fy))
 
 
 def build_camera_overlay_3d(
@@ -299,7 +311,6 @@ def build_camera_overlay_3d(
     v = projector_plane.v_axis
     lw, lh = projector_plane.dimensions
 
-    # 4 corners of the projector rectangle in 3D space
     corners_3d = projector_plane.corners
     if corners_3d is None:
         corners_3d = np.vstack(
@@ -315,7 +326,6 @@ def build_camera_overlay_3d(
     if corners_2d is not None and len(corners_2d) == 4:
         plane_poly = np.rint(corners_2d).astype(np.int32).reshape(-1, 1, 2)
 
-    # Unit vectors u, v, and normal n = normalize(u x v) scaled for clear visibility
     axis_len = max(10.0, 0.15 * min(lw, lh))
     n_axis = np.cross(u, v)
     n_norm = float(np.linalg.norm(n_axis))
@@ -336,35 +346,29 @@ def build_camera_overlay_3d(
     axes_px: Optional[Dict[str, Tuple[Tuple[int, int], Tuple[int, int]]]] = None
     if axes_2d is not None and len(axes_2d) == 4:
         origin_pt = _to_int_pt(axes_2d[0])
-        axes_px = {
-            "u": (origin_pt, _to_int_pt(axes_2d[1])),
-            "v": (origin_pt, _to_int_pt(axes_2d[2])),
-            "n": (origin_pt, _to_int_pt(axes_2d[3])),
-        }
+        u_pt = _to_int_pt(axes_2d[1])
+        v_pt = _to_int_pt(axes_2d[2])
+        n_pt = _to_int_pt(axes_2d[3])
+        if origin_pt is not None and u_pt is not None and v_pt is not None and n_pt is not None:
+            axes_px = {
+                "u": (origin_pt, u_pt),
+                "v": (origin_pt, v_pt),
+                "n": (origin_pt, n_pt),
+            }
 
-    # Pointing ray line & plane intersection point
     ray_line_px: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None
     intersection_px: Optional[Tuple[int, int]] = None
 
-    if p_tip is not None and v_hat is not None:
-        ray_start = p_tip - 0.05 * v_hat
-        if p_intersect is not None:
-            ray_end = p_intersect + 0.05 * v_hat
-        else:
-            ray_end = p_tip + max(lw, lh) * 0.8 * v_hat
-
+    if p_tip is not None and v_hat is not None and p_intersect is not None:
         ray_2d = project_3d_points_to_camera(
-            np.vstack([ray_start, ray_end]), K, D, R_cam, t_cam
+            np.vstack([p_tip, p_intersect]), K, D, R_cam, t_cam
         )
         if ray_2d is not None and len(ray_2d) == 2:
-            ray_line_px = (_to_int_pt(ray_2d[0]), _to_int_pt(ray_2d[1]))
-
-    if p_intersect is not None:
-        inter_2d = project_3d_points_to_camera(
-            p_intersect.reshape(1, 3), K, D, R_cam, t_cam
-        )
-        if inter_2d is not None and len(inter_2d) == 1:
-            intersection_px = _to_int_pt(inter_2d[0])
+            pt_a = _to_int_pt(ray_2d[0])
+            pt_b = _to_int_pt(ray_2d[1])
+            if pt_a is not None and pt_b is not None:
+                ray_line_px = (pt_a, pt_b)
+                intersection_px = pt_b
 
     return CameraOverlay3D(
         plane_polygon_px=plane_poly,
@@ -433,9 +437,9 @@ class HandTrackerBackend:
                 base_options=base_options_cls(model_asset_path=str(model_path)),
                 running_mode=running_mode_cls.VIDEO,
                 num_hands=1,
-                min_hand_detection_confidence=0.65,
-                min_hand_presence_confidence=0.65,
-                min_tracking_confidence=0.6,
+                min_hand_detection_confidence=0.45,
+                min_hand_presence_confidence=0.45,
+                min_tracking_confidence=0.5,
             )
             for _ in range(self._stream_count):
                 try:
@@ -456,8 +460,8 @@ class HandTrackerBackend:
                         hands_api.Hands(
                             static_image_mode=False,
                             max_num_hands=1,
-                            min_detection_confidence=0.7,
-                            min_tracking_confidence=0.6,
+                            min_detection_confidence=0.5,
+                            min_tracking_confidence=0.5,
                         )
                     )
             except Exception:
@@ -585,11 +589,11 @@ def triangulate_landmarks(
 def calculate_pointing_direction(
     points_3d: Dict[str, np.ndarray],
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-    if "INDEX_FINGER_DIP" not in points_3d or "INDEX_FINGER_TIP" not in points_3d:
+    if "INDEX_FINGER_MCP" not in points_3d or "INDEX_FINGER_TIP" not in points_3d:
         return None, None
-    p_dip = points_3d["INDEX_FINGER_DIP"]
+    p_mcp = points_3d["INDEX_FINGER_MCP"]
     p_tip = points_3d["INDEX_FINGER_TIP"]
-    direction = p_tip - p_dip
+    direction = p_tip - p_mcp
     length = float(np.linalg.norm(direction))
     if length < 1e-5:
         return None, None
@@ -610,10 +614,13 @@ def calculate_intersection(
         return None
 
     lam = -(a * x0 + b * y0 + c * z0 + d) / divider
-    if lam < 0.0:
+    if lam < 0.0 or not np.isfinite(lam) or lam > 20000.0:
         return None
 
-    return p_tip + lam * v_hat
+    pt = p_tip + lam * v_hat
+    if not np.isfinite(pt).all():
+        return None
+    return pt
 
 
 def to_screen_pixels(
@@ -654,112 +661,253 @@ def to_screen_pixels(
 
 
 class KalmanFilter2D:
+    """Simple constant-velocity 2D Kalman filter for [x, y, vx, vy]."""
+
     def __init__(
         self,
-        process_noise: float = 25.0,
-        measurement_noise: float = 20.0,
-        hover_boost: float = 4.0,
-        max_jump_px: float = 350.0,
+        process_noise: float = 150.0,
+        measurement_noise: float = 14.0,
     ):
-        """
-        Args:
-            process_noise: Acceleration variance (higher = faster response, less smoothing).
-            measurement_noise: Pixel jitter variance (higher = smoother, more lag).
-            hover_boost: Multiplier on measurement_noise when hand is nearly stationary.
-            max_jump_px: Single-frame jump threshold to guard against tracking glitches.
-        """
         self.process_noise = float(process_noise)
         self.measurement_noise = float(measurement_noise)
-        self.hover_boost = float(hover_boost)
-        self.max_jump_px = float(max_jump_px)
-
-        self.filter = cv2.KalmanFilter(4, 2)
-        self.filter.measurementMatrix = np.array(
-            [[1, 0, 0, 0], [0, 1, 0, 0]], dtype=np.float32
+        self.H = np.array(
+            [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float64
         )
+        self.I4 = np.eye(4, dtype=np.float64)
+        self.x = np.zeros((4, 1), dtype=np.float64)
+        self.P = np.eye(4, dtype=np.float64) * 10.0
         self.initialized = False
         self._last_update_time: Optional[float] = None
-        self._glitch_count = 0
-        self.reset()
 
     def reset(self) -> None:
-        zero_state = np.zeros((4, 1), dtype=np.float32)
-        initial_covariance = np.eye(4, dtype=np.float32) * 10.0
-        self.filter.statePre = zero_state.copy()
-        self.filter.statePost = zero_state.copy()
-        self.filter.errorCovPre = initial_covariance.copy()
-        self.filter.errorCovPost = initial_covariance.copy()
-        self.filter.transitionMatrix = np.eye(4, dtype=np.float32)
-        self.filter.processNoiseCov = np.eye(4, dtype=np.float32) * self.process_noise
-        self.filter.measurementNoiseCov = (
-            np.eye(2, dtype=np.float32) * self.measurement_noise
-        )
+        self.x = np.zeros((4, 1), dtype=np.float64)
+        self.P = np.eye(4, dtype=np.float64) * 10.0
         self.initialized = False
         self._last_update_time = None
-        self._glitch_count = 0
 
-    def _update_matrices(self, dt: float) -> None:
-        self.filter.transitionMatrix = np.array(
+    def update(self, x: float, y: float, now: Optional[float] = None) -> Tuple[int, int]:
+        xf = float(x)
+        yf = float(y)
+        if not (np.isfinite(xf) and np.isfinite(yf)):
+            return (round(float(self.x[0, 0])), round(float(self.x[1, 0]))) if self.initialized else (0, 0)
+
+        ts = time.perf_counter() if now is None else now
+        if not self.initialized:
+            self.x = np.array([[xf], [yf], [0.0], [0.0]], dtype=np.float64)
+            self.P = np.eye(4, dtype=np.float64) * 10.0
+            self.initialized = True
+            self._last_update_time = ts
+            return round(xf), round(yf)
+
+        dt = min(0.25, max(0.001, ts - (self._last_update_time or ts)))
+        self._last_update_time = ts
+
+        F = np.array(
             [
                 [1.0, 0.0, dt, 0.0],
                 [0.0, 1.0, 0.0, dt],
                 [0.0, 0.0, 1.0, 0.0],
                 [0.0, 0.0, 0.0, 1.0],
             ],
-            dtype=np.float32,
+            dtype=np.float64,
         )
-
-        # Discrete constant-velocity kinematic process noise Q(dt)
         dt2 = dt * dt
         dt3 = dt2 * dt
         dt4 = dt2 * dt2
         q = self.process_noise
-        self.filter.processNoiseCov = np.array(
+        Q = np.array(
             [
                 [0.25 * dt4 * q, 0.0, 0.5 * dt3 * q, 0.0],
                 [0.0, 0.25 * dt4 * q, 0.0, 0.5 * dt3 * q],
                 [0.5 * dt3 * q, 0.0, dt2 * q, 0.0],
                 [0.0, 0.5 * dt3 * q, 0.0, dt2 * q],
             ],
-            dtype=np.float32,
+            dtype=np.float64,
         )
 
-        # Increase measurement trust penalty when velocity is low to eliminate hover jitter
-        vx = float(self.filter.statePost[2, 0])
-        vy = float(self.filter.statePost[3, 0])
-        speed = float(np.hypot(vx, vy))
-        # Smoothly transitions from hover_boost (at 0 px/s) down to 1.0 (above ~400 px/s)
-        scale = 1.0 + (self.hover_boost - 1.0) * np.exp(-speed / 150.0)
-        self.filter.measurementNoiseCov = (
-            np.eye(2, dtype=np.float32) * (self.measurement_noise * scale)
-        )
+        # Predict
+        self.x = F @ self.x
+        self.P = F @ self.P @ F.T + Q
 
-    def update(self, x: float, y: float) -> Tuple[int, int]:
-        if not self.initialized:
-            state = np.array([[x], [y], [0.0], [0.0]], dtype=np.float32)
-            self.filter.statePre = state.copy()
-            self.filter.statePost = state.copy()
-            self.initialized = True
-            self._last_update_time = time.perf_counter()
-            return round(x), round(y)
+        # Update
+        R = np.eye(2, dtype=np.float64) * self.measurement_noise
+        z = np.array([[xf], [yf]], dtype=np.float64)
+        y_innov = z - (self.H @ self.x)
+        S = self.H @ self.P @ self.H.T + R
+        K = self.P @ self.H.T @ np.linalg.inv(S)
+        self.x = self.x + (K @ y_innov)
+        self.P = (self.I4 - (K @ self.H)) @ self.P
 
-        now = time.perf_counter()
-        dt = min(0.25, max(0.001, now - (self._last_update_time or now)))
-        self._last_update_time = now
+        return round(float(self.x[0, 0])), round(float(self.x[1, 0]))
 
-        # Guard against single-frame tracking teleports
-        cur_x = float(self.filter.statePost[0, 0])
-        cur_y = float(self.filter.statePost[1, 0])
-        if np.hypot(x - cur_x, y - cur_y) > self.max_jump_px and self._glitch_count < 2:
-            self._glitch_count += 1
-            return round(cur_x), round(cur_y)
-        self._glitch_count = 0
 
-        self._update_matrices(dt)
-        self.filter.predict()
-        measurement = np.array([[x], [y]], dtype=np.float32)
-        corrected = self.filter.correct(measurement)
-        return round(float(corrected[0, 0])), round(float(corrected[1, 0]))
+class TrackingWorker:
+    """Runs stereo hand detection and 3D plane intersection off the Qt UI thread."""
+
+    def __init__(
+        self,
+        tracker: HandTrackerBackend,
+        calibration: Optional[StereoCalibration],
+        projector_plane: Optional[ProjectorPlane],
+        screen_resolution: Tuple[int, int],
+    ):
+        self.tracker = tracker
+        self.calibration = calibration
+        self.projector_plane = projector_plane
+        self.screen_resolution = screen_resolution
+
+        self._lock = threading.Lock()
+        self._pending_job: Optional[Tuple[np.ndarray, np.ndarray, Tuple[float, float]]] = None
+        self._latest_result: Optional[dict] = None
+        self._last_pair: Optional[Tuple[float, float]] = None
+        self._last_mp_at: Optional[float] = None
+        self._mp_fps: float = 0.0
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="StereoTrackerWorker", daemon=True)
+        self._thread.start()
+
+    def set_context(
+        self,
+        calibration: Optional[StereoCalibration],
+        projector_plane: Optional[ProjectorPlane],
+        screen_resolution: Tuple[int, int],
+    ) -> None:
+        with self._lock:
+            self.calibration = calibration
+            self.projector_plane = projector_plane
+            self.screen_resolution = screen_resolution
+            self._last_pair = None
+
+    def submit_pair(
+        self,
+        left_frame: np.ndarray,
+        right_frame: np.ndarray,
+        pair_ts: Tuple[float, float],
+    ) -> None:
+        with self._lock:
+            if pair_ts == self._last_pair:
+                return
+            self._pending_job = (left_frame.copy(), right_frame.copy(), pair_ts)
+        self._wake_event.set()
+
+    def pop_latest_result(self) -> Optional[dict]:
+        with self._lock:
+            res = self._latest_result
+            self._latest_result = None
+            return res
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._wake_event.wait(timeout=0.01)
+            self._wake_event.clear()
+            if self._stop_event.is_set():
+                break
+
+            with self._lock:
+                job = self._pending_job
+                self._pending_job = None
+                calib = self.calibration
+                plane = self.projector_plane
+                screen_res = self.screen_resolution
+
+            if job is None:
+                continue
+
+            left_frame, right_frame, pair_ts = job
+            with self._lock:
+                self._last_pair = pair_ts
+
+            t0 = time.perf_counter()
+            raw1 = self.tracker.detect_index_landmarks(left_frame, stream_index=0)
+            raw2 = self.tracker.detect_index_landmarks(right_frame, stream_index=1)
+            mp_done = time.perf_counter()
+
+            if self._last_mp_at is not None:
+                dt_mp = mp_done - self._last_mp_at
+                if dt_mp > 0.0:
+                    inst_mp_fps = 1.0 / dt_mp
+                    self._mp_fps = (
+                        inst_mp_fps
+                        if self._mp_fps <= 0.0
+                        else (0.85 * self._mp_fps + 0.15 * inst_mp_fps)
+                    )
+            self._last_mp_at = mp_done
+
+            outcome: dict = {
+                "pair_ts": pair_ts,
+                "computed_at": time.perf_counter(),
+                "elapsed_s": time.perf_counter() - t0,
+                "mp_fps": self._mp_fps,
+                "raw1": raw1,
+                "raw2": raw2,
+                "p_tip": None,
+                "v_hat": None,
+                "p_intersect": None,
+                "raw_px": None,
+                "status": "Show index finger to both cameras to point.",
+            }
+
+            if raw1 is None or raw2 is None:
+                with self._lock:
+                    self._latest_result = outcome
+                continue
+
+            if calib is None or plane is None:
+                outcome["status"] = (
+                    "Missing calibration_params.json or projector_calibration.json — run calibration first."
+                )
+                with self._lock:
+                    self._latest_result = outcome
+                continue
+
+            try:
+                frame_calib = calibration_for_frame_sizes(
+                    calib,
+                    (left_frame.shape[1], left_frame.shape[0]),
+                    (right_frame.shape[1], right_frame.shape[0]),
+                )
+                undist1 = _undistort_landmarks(raw1, frame_calib.K1, frame_calib.D1)
+                undist2 = _undistort_landmarks(raw2, frame_calib.K2, frame_calib.D2)
+                points_3d = triangulate_landmarks(
+                    undist1, undist2, frame_calib.P1, frame_calib.P2
+                )
+                p_tip, v_hat = calculate_pointing_direction(points_3d)
+                if p_tip is None or v_hat is None:
+                    outcome["status"] = "Could not compute valid 3D index finger direction."
+                else:
+                    p_intersect = calculate_intersection(
+                        p_tip, v_hat, plane.plane_coeffs
+                    )
+                    outcome["p_tip"] = p_tip
+                    outcome["v_hat"] = v_hat
+                    outcome["p_intersect"] = p_intersect
+                    if p_intersect is None:
+                        outcome["status"] = (
+                            "Pointing ray does not intersect the calibrated projector plane."
+                        )
+                    else:
+                        outcome["raw_px"] = to_screen_pixels(
+                            p_intersect,
+                            plane.p_origin,
+                            plane.u_axis,
+                            plane.v_axis,
+                            plane.dimensions,
+                            screen_res,
+                            plane.plane_to_pixel_homography,
+                            plane.projector_resolution,
+                        )
+            except (ValueError, cv2.error, np.linalg.LinAlgError) as err:
+                outcome["status"] = f"Tracking/projection error: {err}"
+
+            with self._lock:
+                self._latest_result = outcome
 
 
 class CameraPanel(QFrame):
@@ -785,7 +933,6 @@ class CameraPanel(QFrame):
         vis = frame.copy()
 
         if overlay_3d is not None:
-            # 1. Projector rectangle in 3D space
             if overlay_3d.plane_polygon_px is not None:
                 fill = vis.copy()
                 cv2.fillPoly(fill, [overlay_3d.plane_polygon_px], (255, 160, 40))
@@ -799,7 +946,6 @@ class CameraPanel(QFrame):
                     lineType=cv2.LINE_AA,
                 )
 
-            # 2. Unit vectors of plane (u = cyan/reddish, v = green, n = amber/blue)
             if overlay_3d.axes_px is not None:
                 axis_styles = {
                     "u": ((0, 120, 255), "u"),
@@ -808,10 +954,12 @@ class CameraPanel(QFrame):
                 }
                 for key, (start_pt, end_pt) in overlay_3d.axes_px.items():
                     color, label = axis_styles.get(key, ((255, 255, 255), key))
+                    p1 = (int(start_pt[0]), int(start_pt[1]))
+                    p2 = (int(end_pt[0]), int(end_pt[1]))
                     cv2.arrowedLine(
                         vis,
-                        start_pt,
-                        end_pt,
+                        p1,
+                        p2,
                         color=color,
                         thickness=2,
                         line_type=cv2.LINE_AA,
@@ -820,7 +968,7 @@ class CameraPanel(QFrame):
                     cv2.putText(
                         vis,
                         label,
-                        (end_pt[0] + 5, end_pt[1] - 5),
+                        (p2[0] + 5, p2[1] - 5),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.55,
                         color,
@@ -828,14 +976,15 @@ class CameraPanel(QFrame):
                         cv2.LINE_AA,
                     )
 
-            # 3. Pointing ray line
             if overlay_3d.ray_line_px is not None:
                 p_a, p_b = overlay_3d.ray_line_px
-                cv2.line(vis, p_a, p_b, (0, 255, 255), 2, cv2.LINE_AA)
+                pt1 = (int(p_a[0]), int(p_a[1]))
+                pt2 = (int(p_b[0]), int(p_b[1]))
+                cv2.line(vis, pt1, pt2, (0, 255, 255), 2, cv2.LINE_AA)
 
-            # 4. Intersection point on projector plane
             if overlay_3d.intersection_px is not None:
-                ix, iy = overlay_3d.intersection_px
+                ix = int(overlay_3d.intersection_px[0])
+                iy = int(overlay_3d.intersection_px[1])
                 cv2.circle(vis, (ix, iy), 11, (0, 0, 255), 2, cv2.LINE_AA)
                 cv2.circle(vis, (ix, iy), 5, (0, 255, 255), -1, cv2.LINE_AA)
 
@@ -855,7 +1004,7 @@ class CameraPanel(QFrame):
                 cv2.polylines(vis, [pts], False, (80, 190, 255), 3, cv2.LINE_AA)
             for name, pt in landmarks.items():
                 color = (0, 0, 255) if name == "INDEX_FINGER_TIP" else (70, 220, 255)
-                cv2.circle(vis, tuple(np.rint(pt).astype(int)), 6, color, -1, cv2.LINE_AA)
+                cv2.circle(vis, (int(round(float(pt[0]))), int(round(float(pt[1])))), 6, color, -1, cv2.LINE_AA)
 
         if header_text:
             cv2.putText(
@@ -929,7 +1078,8 @@ class VirtualPointerWindow(QMainWindow):
         cam_settings: dict,
         calibration: Optional[StereoCalibration],
         projector_plane: Optional[ProjectorPlane],
-        screen,
+        screens: List,
+        initial_screen_idx: int,
         laser_overlay: LaserOverlay,
         tracker: Optional[HandTrackerBackend],
         tracker_error: Optional[str],
@@ -940,12 +1090,34 @@ class VirtualPointerWindow(QMainWindow):
         self.projector_plane = projector_plane
         self.tracker = tracker
         self.tracker_error = tracker_error
+        self.screens = screens
         self.kalman = KalmanFilter2D()
-        self._last_processed_pair: Optional[Tuple[float, float]] = None
         self._last_processed_at: Optional[float] = None
         self._processing_fps = 0.0
-        self.screen_geometry = screen.geometry()
+        self._mp_fps = 0.0
+        self.screen_geometry = self.screens[initial_screen_idx].geometry()
         self.laser_overlay = laser_overlay
+
+        self._cached_raw1: Optional[Dict[str, np.ndarray]] = None
+        self._cached_raw2: Optional[Dict[str, np.ndarray]] = None
+        self._cached_p_tip: Optional[np.ndarray] = None
+        self._cached_v_hat: Optional[np.ndarray] = None
+        self._cached_p_intersect: Optional[np.ndarray] = None
+        self._cached_plane_key: Optional[Tuple[int, int, int, int]] = None
+        self._cached_base_overlay1: Optional[CameraOverlay3D] = None
+        self._cached_base_overlay2: Optional[CameraOverlay3D] = None
+        self._cached_ray_overlay1: Optional[CameraOverlay3D] = None
+        self._cached_ray_overlay2: Optional[CameraOverlay3D] = None
+        self._last_status_text: str = ""
+
+        self._worker: Optional[TrackingWorker] = None
+        if self.tracker is not None:
+            self._worker = TrackingWorker(
+                tracker=self.tracker,
+                calibration=self.calibration,
+                projector_plane=self.projector_plane,
+                screen_resolution=(self.screen_geometry.width(), self.screen_geometry.height()),
+            )
 
         self._scan_bridge = _ScanSignalBridge()
         self._scan_bridge.cameras_scanned.connect(self._on_cameras_scanned)
@@ -965,14 +1137,26 @@ class VirtualPointerWindow(QMainWindow):
         top_bar = QHBoxLayout()
         top_bar.addWidget(QLabel("Left (Main) Cam:"))
         self.left_cam_combo = QComboBox()
-        self.left_cam_combo.setMinimumWidth(75)
+        self.left_cam_combo.setMinimumWidth(65)
         top_bar.addWidget(self.left_cam_combo)
 
-        top_bar.addSpacing(12)
+        top_bar.addSpacing(8)
         top_bar.addWidget(QLabel("Right Cam:"))
         self.right_cam_combo = QComboBox()
-        self.right_cam_combo.setMinimumWidth(75)
+        self.right_cam_combo.setMinimumWidth(65)
         top_bar.addWidget(self.right_cam_combo)
+
+        top_bar.addSpacing(8)
+        top_bar.addWidget(QLabel("Projector Screen:"))
+        self.screen_combo = QComboBox()
+        self.screen_combo.setMinimumWidth(140)
+        for idx, scr in enumerate(self.screens):
+            g = scr.geometry()
+            self.screen_combo.addItem(f"Screen {idx} ({g.width()}x{g.height()})", idx)
+        combo_pos = self.screen_combo.findData(initial_screen_idx)
+        self.screen_combo.setCurrentIndex(combo_pos if combo_pos >= 0 else 0)
+        self.screen_combo.currentIndexChanged.connect(self._on_screen_changed)
+        top_bar.addWidget(self.screen_combo)
 
         top_bar.addSpacing(8)
         self.rescan_btn = QPushButton("Rescan Cams")
@@ -981,15 +1165,9 @@ class VirtualPointerWindow(QMainWindow):
 
         top_bar.addStretch()
 
-        if self.projector_plane is not None:
-            lw, lh = self.projector_plane.dimensions
-            top_bar.addWidget(
-                QLabel(
-                    f"Plane: {lw:.1f}×{lh:.1f} | Screen: {self.screen_geometry.width()}×{self.screen_geometry.height()}"
-                )
-            )
-        else:
-            top_bar.addWidget(QLabel("Plane: MISSING"))
+        self.plane_screen_label = QLabel()
+        self._refresh_plane_screen_label()
+        top_bar.addWidget(self.plane_screen_label)
 
         layout.addLayout(top_bar)
 
@@ -1004,7 +1182,7 @@ class VirtualPointerWindow(QMainWindow):
         self.status.setStyleSheet("color: #a9bacb; padding: 6px;")
         layout.addWidget(self.status)
         self.setCentralWidget(central)
-        self.setMinimumSize(920, 480)
+        self.setMinimumSize(960, 480)
 
         left_init = int(self.cam_settings.get("left_camera_index", 0))
         right_init = int(self.cam_settings.get("right_camera_index", 1))
@@ -1018,7 +1196,7 @@ class VirtualPointerWindow(QMainWindow):
             settings=self.cam_settings,
             left_idx=self._selected_left_idx(),
             right_idx=self._selected_right_idx(),
-            on_scan_complete=self._scan_bridge.cameras_scanned.emit
+            on_scan_complete=self._scan_bridge.cameras_scanned.emit,
         )
 
         QTimer.singleShot(250, self._request_camera_scan)
@@ -1026,6 +1204,76 @@ class VirtualPointerWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_pointer)
         self.timer.start(30)
+
+    def _refresh_plane_screen_label(self) -> None:
+        if self.projector_plane is not None:
+            lw, lh = self.projector_plane.dimensions
+            self.plane_screen_label.setText(
+                f"Plane: {lw:.1f}×{lh:.1f} | Screen: {self.screen_geometry.width()}×{self.screen_geometry.height()}"
+            )
+        else:
+            self.plane_screen_label.setText("Plane: MISSING")
+
+    def _on_screen_changed(self) -> None:
+        idx_data = self.screen_combo.currentData()
+        idx = int(idx_data) if idx_data is not None else 0
+        if 0 <= idx < len(self.screens):
+            self.screen_geometry = self.screens[idx].geometry()
+            self._refresh_plane_screen_label()
+            self.kalman.reset()
+            if self._worker is not None:
+                self._worker.set_context(
+                    self.calibration,
+                    self.projector_plane,
+                    (self.screen_geometry.width(), self.screen_geometry.height()),
+                )
+
+    def _clear_cached_tracking(self, clear_landmarks: bool = True) -> None:
+        if clear_landmarks:
+            self._cached_raw1 = None
+            self._cached_raw2 = None
+        self._cached_p_tip = None
+        self._cached_v_hat = None
+        self._cached_p_intersect = None
+        self._cached_ray_overlay1 = None
+        self._cached_ray_overlay2 = None
+
+    def _set_status_if_changed(self, text: str) -> None:
+        if text != self._last_status_text:
+            self._last_status_text = text
+            self.status.setText(text)
+
+    def _set_laser_screen_px(self, px: Optional[Tuple[int, int]]) -> None:
+        if px is None:
+            self.laser_overlay.set_position(None)
+            return
+        overlay_geom = self.laser_overlay.geometry()
+        self.laser_overlay.set_position(
+            (
+                int(px[0]) + int(self.screen_geometry.x()) - int(overlay_geom.x()),
+                int(px[1]) + int(self.screen_geometry.y()) - int(overlay_geom.y()),
+            )
+        )
+
+    def _get_base_overlays(
+        self, frame_calib: Optional[StereoCalibration], size1: Tuple[int, int], size2: Tuple[int, int]
+    ) -> Tuple[Optional[CameraOverlay3D], Optional[CameraOverlay3D]]:
+        if self.projector_plane is None or frame_calib is None:
+            return None, None
+        key = (size1[0], size1[1], size2[0], size2[1])
+        if (
+            key != self._cached_plane_key
+            or self._cached_base_overlay1 is None
+            or self._cached_base_overlay2 is None
+        ):
+            self._cached_plane_key = key
+            self._cached_base_overlay1 = build_camera_overlay_3d(
+                self.projector_plane, frame_calib, is_right_camera=False
+            )
+            self._cached_base_overlay2 = build_camera_overlay_3d(
+                self.projector_plane, frame_calib, is_right_camera=True
+            )
+        return self._cached_base_overlay1, self._cached_base_overlay2
 
     def _populate_camera_combos(self, cams: List[int], left_idx: int, right_idx: int):
         all_items = sorted(set(cams) | {left_idx, right_idx})
@@ -1055,7 +1303,7 @@ class VirtualPointerWindow(QMainWindow):
         return int(data) if data is not None else int(self.right_cam_combo.currentText() or 1)
 
     def _request_camera_scan(self):
-        self.status.setText("Scanning available cameras...")
+        self._set_status_if_changed("Scanning available cameras...")
         self.capture.request_scan()
 
     def _on_cameras_scanned(self, cams: List[int]):
@@ -1072,14 +1320,32 @@ class VirtualPointerWindow(QMainWindow):
 
         self._populate_camera_combos(cams, cur_l, cur_r)
         self.kalman.reset()
-        self._last_processed_pair = None
+        self._clear_cached_tracking()
+        if self._worker is not None:
+            self._worker.set_context(
+                self.calibration,
+                self.projector_plane,
+                (self.screen_geometry.width(), self.screen_geometry.height()),
+            )
         self.capture.set_indices(self._selected_left_idx(), self._selected_right_idx())
-        self.status.setText(f"Detected cameras: {cams}")
+        self._set_status_if_changed(f"Detected cameras: {cams}")
 
     def _on_cam_combo_changed(self):
         self.kalman.reset()
-        self._last_processed_pair = None
+        self._clear_cached_tracking()
+        if self._worker is not None:
+            self._worker.set_context(
+                self.calibration,
+                self.projector_plane,
+                (self.screen_geometry.width(), self.screen_geometry.height()),
+            )
         self.capture.set_indices(self._selected_left_idx(), self._selected_right_idx())
+
+    def _handle_dropout(self, reason: str) -> None:
+        self._set_laser_screen_px(None)
+        self.kalman.reset()
+        self._clear_cached_tracking()
+        self._set_status_if_changed(reason)
 
     def update_pointer(self) -> None:
         display_snap = self.capture.get_snapshot(copy_frames=False)
@@ -1095,13 +1361,14 @@ class VirtualPointerWindow(QMainWindow):
         left_idx = int(display_snap["left_idx"])
         right_idx = int(display_snap["right_idx"])
 
+        mp_suffix = f" | MP {self._mp_fps:.1f} FPS" if self._mp_fps > 0.0 else ""
         head_l = (
-            f"LEFT #{left_idx} | CAPTURE {fps_l:.1f} FPS"
+            f"LEFT #{left_idx} | CAPTURE {fps_l:.1f} FPS{mp_suffix}"
             if online_l
             else f"LEFT #{left_idx} | RECONNECTING"
         )
         head_r = (
-            f"RIGHT #{right_idx} | CAPTURE {fps_r:.1f} FPS"
+            f"RIGHT #{right_idx} | CAPTURE {fps_r:.1f} FPS{mp_suffix}"
             if online_r
             else f"RIGHT #{right_idx} | RECONNECTING"
         )
@@ -1114,148 +1381,118 @@ class VirtualPointerWindow(QMainWindow):
                 (frame2.shape[1], frame2.shape[0]),
             )
 
-        base_overlay1 = build_camera_overlay_3d(
-            self.projector_plane, frame_calib, is_right_camera=False
+        base_overlay1, base_overlay2 = (
+            self._get_base_overlays(
+                frame_calib,
+                (frame1.shape[1], frame1.shape[0]),
+                (frame2.shape[1], frame2.shape[0]),
+            )
+            if (frame1 is not None and frame2 is not None)
+            else (None, None)
         )
-        base_overlay2 = build_camera_overlay_3d(
-            self.projector_plane, frame_calib, is_right_camera=True
-        )
-
-        if frame1 is not None:
-            self.camera1.set_frame(frame1, None, head_l, base_overlay1)
-        if frame2 is not None:
-            self.camera2.set_frame(frame2, None, head_r, base_overlay2)
 
         if frame1 is None or frame2 is None:
-            self.laser_overlay.set_position(None)
-            self.kalman.reset()
-            self._last_processed_pair = None
-            self.status.setText("Waiting for frames from both cameras...")
+            if frame1 is not None:
+                self.camera1.set_frame(frame1, None, head_l, None)
+            if frame2 is not None:
+                self.camera2.set_frame(frame2, None, head_r, None)
+            self._handle_dropout("Waiting for frames from both cameras...")
             return
 
-        if self.tracker is None:
-            self.laser_overlay.set_position(None)
-            self.status.setText(f"Hand tracker unavailable: {self.tracker_error}")
+        if self._worker is None or self.tracker is None:
+            self.camera1.set_frame(frame1, None, head_l, base_overlay1)
+            self.camera2.set_frame(frame2, None, head_r, base_overlay2)
+            self._set_laser_screen_px(None)
+            self._set_status_if_changed(f"Hand tracker unavailable: {self.tracker_error}")
             return
 
-        if self.calibration is None or self.projector_plane is None or frame_calib is None:
-            self.laser_overlay.set_position(None)
-            self.status.setText(
-                "Missing calibration_params.json or projector_calibration.json — run calibration first."
+        if process_frame1 is not None and process_frame2 is not None:
+            pair_timestamp = (
+                float(snap["left_timestamp"]),
+                float(snap["right_timestamp"]),
             )
-            return
+            self._worker.submit_pair(process_frame1, process_frame2, pair_timestamp)
 
-        if process_frame1 is None or process_frame2 is None:
-            self.laser_overlay.set_position(None)
-            self.kalman.reset()
-            self._last_processed_pair = None
-            self.status.setText("Waiting for a synchronized stereo frame pair...")
-            return
+        result = self._worker.pop_latest_result()
+        if result is not None:
+            self._mp_fps = float(result.get("mp_fps", self._mp_fps))
+            computed_at = float(result["computed_at"])
+            if self._last_processed_at is not None:
+                dt_proc = computed_at - self._last_processed_at
+                if dt_proc > 0.0:
+                    self._processing_fps = 0.85 * self._processing_fps + 0.15 / dt_proc
+            self._last_processed_at = computed_at
 
-        pair_timestamp = (
-            float(snap["left_timestamp"]),
-            float(snap["right_timestamp"]),
-        )
-        if pair_timestamp == self._last_processed_pair:
-            return
-        self._last_processed_pair = pair_timestamp
-        processed_at = time.perf_counter()
-        if self._last_processed_at is not None:
-            dt = processed_at - self._last_processed_at
-            if dt > 0.0:
-                self._processing_fps = 0.85 * self._processing_fps + 0.15 / dt
-        self._last_processed_at = processed_at
+            raw1 = result["raw1"]
+            raw2 = result["raw2"]
+            p_tip = result["p_tip"]
+            v_hat = result["v_hat"]
+            p_intersect = result["p_intersect"]
+            raw_px = result["raw_px"]
 
-        raw1 = self.tracker.detect_index_landmarks(process_frame1, stream_index=0)
-        raw2 = self.tracker.detect_index_landmarks(process_frame2, stream_index=1)
+            if raw1 is not None and raw2 is not None:
+                self._cached_raw1 = raw1
+                self._cached_raw2 = raw2
+            else:
+                self._cached_raw1 = None
+                self._cached_raw2 = None
 
-        if raw1 is None or raw2 is None:
-            self.camera1.set_frame(frame1, raw1, head_l, base_overlay1)
-            self.camera2.set_frame(frame2, raw2, head_r, base_overlay2)
-            self.laser_overlay.set_position(None)
-            self.kalman.reset()
-            self.status.setText("Show index finger to both cameras to point.")
-            return
-
-        try:
-            undist1 = _undistort_landmarks(raw1, frame_calib.K1, frame_calib.D1)
-            undist2 = _undistort_landmarks(raw2, frame_calib.K2, frame_calib.D2)
-
-            points_3d = triangulate_landmarks(
-                undist1, undist2, frame_calib.P1, frame_calib.P2
-            )
-            p_tip, v_hat = calculate_pointing_direction(points_3d)
-            if p_tip is None or v_hat is None:
-                self.camera1.set_frame(frame1, raw1, head_l, base_overlay1)
-                self.camera2.set_frame(frame2, raw2, head_r, base_overlay2)
-                self.laser_overlay.set_position(None)
-                self.kalman.reset()
-                self.status.setText("Could not compute valid 3D index finger direction.")
-                return
-
-            p_intersect = calculate_intersection(
-                p_tip, v_hat, self.projector_plane.plane_coeffs
-            )
-
-            overlay1 = build_camera_overlay_3d(
-                self.projector_plane,
-                frame_calib,
-                is_right_camera=False,
-                p_tip=p_tip,
-                v_hat=v_hat,
-                p_intersect=p_intersect,
-            )
-            overlay2 = build_camera_overlay_3d(
-                self.projector_plane,
-                frame_calib,
-                is_right_camera=True,
-                p_tip=p_tip,
-                v_hat=v_hat,
-                p_intersect=p_intersect,
-            )
-            self.camera1.set_frame(frame1, raw1, head_l, overlay1)
-            self.camera2.set_frame(frame2, raw2, head_r, overlay2)
-
-            if p_intersect is None:
-                self.laser_overlay.set_position(None)
-                self.kalman.reset()
-                self.status.setText("Pointing ray does not intersect the calibrated projector plane.")
-                return
-
-            resolution = (self.screen_geometry.width(), self.screen_geometry.height())
-            raw_px = to_screen_pixels(
-                p_intersect,
-                self.projector_plane.p_origin,
-                self.projector_plane.u_axis,
-                self.projector_plane.v_axis,
-                self.projector_plane.dimensions,
-                resolution,
-                self.projector_plane.plane_to_pixel_homography,
-                self.projector_plane.projector_resolution,
-            )
-            filtered_px = self.kalman.update(*raw_px)
-
-            overlay_geom = self.laser_overlay.geometry()
-            self.laser_overlay.set_position(
-                (
-                    filtered_px[0] + self.screen_geometry.x() - overlay_geom.x(),
-                    filtered_px[1] + self.screen_geometry.y() - overlay_geom.y(),
+            if (
+                p_tip is not None
+                and v_hat is not None
+                and p_intersect is not None
+                and frame_calib is not None
+                and self.projector_plane is not None
+            ):
+                self._cached_p_tip = p_tip
+                self._cached_v_hat = v_hat
+                self._cached_p_intersect = p_intersect
+                self._cached_ray_overlay1 = build_camera_overlay_3d(
+                    self.projector_plane,
+                    frame_calib,
+                    is_right_camera=False,
+                    p_tip=p_tip,
+                    v_hat=v_hat,
+                    p_intersect=p_intersect,
                 )
-            )
-            self.status.setText(
-                f"Pointer: ({filtered_px[0]}, {filtered_px[1]}) px | "
-                f"3D Tip: ({p_tip[0]:.1f}, {p_tip[1]:.1f}, {p_tip[2]:.1f}) | "
-                f"Processing: {self._processing_fps:.1f} FPS"
-            )
-        except (ValueError, cv2.error, np.linalg.LinAlgError) as err:
-            self.camera1.set_frame(frame1, raw1, head_l, base_overlay1)
-            self.camera2.set_frame(frame2, raw2, head_r, base_overlay2)
-            self.laser_overlay.set_position(None)
-            self.kalman.reset()
-            self.status.setText(f"Tracking/projection error: {err}")
+                self._cached_ray_overlay2 = build_camera_overlay_3d(
+                    self.projector_plane,
+                    frame_calib,
+                    is_right_camera=True,
+                    p_tip=p_tip,
+                    v_hat=v_hat,
+                    p_intersect=p_intersect,
+                )
+            else:
+                self._clear_cached_tracking(clear_landmarks=False)
+
+            if raw_px is not None:
+                filtered_px = self.kalman.update(
+                    float(raw_px[0]), float(raw_px[1]), now=computed_at
+                )
+                self._set_laser_screen_px(filtered_px)
+                tip = self._cached_p_tip
+                tip_str = (
+                    f"({tip[0]:.1f}, {tip[1]:.1f}, {tip[2]:.1f})" if tip is not None else "(n/a)"
+                )
+                self._set_status_if_changed(
+                    f"Pointer: ({filtered_px[0]}, {filtered_px[1]}) px | "
+                    f"3D Tip: {tip_str} | "
+                    f"MP: {self._mp_fps:.1f} FPS | "
+                    f"Proc: {self._processing_fps:.1f} FPS"
+                )
+            else:
+                self._handle_dropout(str(result["status"]))
+
+        ov1 = self._cached_ray_overlay1 if self._cached_ray_overlay1 is not None else base_overlay1
+        ov2 = self._cached_ray_overlay2 if self._cached_ray_overlay2 is not None else base_overlay2
+        self.camera1.set_frame(frame1, self._cached_raw1, head_l, ov1)
+        self.camera2.set_frame(frame2, self._cached_raw2, head_r, ov2)
 
     def closeEvent(self, event) -> None:
         self.timer.stop()
+        if self._worker is not None:
+            self._worker.stop()
         self.capture.close()
         if self.tracker is not None:
             self.tracker.close()
@@ -1304,7 +1541,6 @@ def main() -> int:
             parser.error(f"Screen index must be between 0 and {len(screens) - 1}.")
         target_screen_idx = args.screen
 
-    screen = screens[target_screen_idx]
     desktop_geometry = screens[0].geometry()
     for other_screen in screens[1:]:
         desktop_geometry = desktop_geometry.united(other_screen.geometry())
@@ -1342,7 +1578,8 @@ def main() -> int:
         cam_settings=cam_settings,
         calibration=calibration,
         projector_plane=projector_plane,
-        screen=screen,
+        screens=screens,
+        initial_screen_idx=target_screen_idx,
         laser_overlay=laser_overlay,
         tracker=tracker,
         tracker_error=tracker_error,

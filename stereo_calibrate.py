@@ -1,10 +1,15 @@
+import os
+
+# Must run before cv2 is imported anywhere (MSMF hardware transforms stall camera open/negotiation)
+os.environ["OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"] = "0"
+
 import glob
 import json
 import os
+import re
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
-import re
 from typing import List, Optional, Tuple
 
 import cv2
@@ -20,10 +25,14 @@ SETTINGS_FILE = "./camera_settings.json"
 CALIB_IMAGES_DIR = "./stereo_calibration_images"
 CALIB_PARAMS_FILE = "./calibration_params.json"
 
+MIN_ERROR_THRESHOLD_PX = 0.5
+MAX_ERROR_THRESHOLD_PX = 5.0
+MIN_CALIBRATION_PAIRS = 4
+
 DEFAULT_SETTINGS = {
     "left_camera_index": 0,
     "right_camera_index": 1,
-    "resolution": "1280x720",
+    "resolution": "1280x860",
     "fps": 30,
     "focus": 0,
     "autofocus": False,
@@ -34,9 +43,17 @@ DEFAULT_SETTINGS = {
     "checkerboard_cols": 8,   # inner corners horizontally (9 squares -> 8 inner corners)
     "checkerboard_rows": 6,   # inner corners vertically (7 squares -> 6 inner corners)
     "square_size_mm": 25.0,
+    "max_pair_error_px": 1.5,
 }
 
-RESOLUTIONS = ["640x480", "800x600", "1280x720", "1920x1080"]
+RESOLUTIONS = ["640x480", "800x600", "1280x720", "1280x860", "1920x1080"]
+
+
+def _clamp_error_threshold(value: float) -> float:
+    """Keep error threshold strictly within [0.5, 5.0] pixels."""
+    if not np.isfinite(value):
+        return 1.5
+    return float(max(MIN_ERROR_THRESHOLD_PX, min(MAX_ERROR_THRESHOLD_PX, value)))
 
 
 def _orient_corners_top_left(corners: np.ndarray, pattern_size: Tuple[int, int]) -> np.ndarray:
@@ -138,7 +155,7 @@ class CalibrationReviewWindow:
         self.app = app
         self.win = tk.Toplevel(app.root)
         self.win.title("Calibration Pair Review — Corners & Coordinate Axes")
-        self.win.geometry("1220x740")
+        self.win.geometry("1260x740")
         self.win.protocol("WM_DELETE_WINDOW", self.close)
 
         self.selected_idx = 0
@@ -155,19 +172,37 @@ class CalibrationReviewWindow:
         self.info_var = tk.StringVar(value="")
         ttk.Label(top, textvariable=self.info_var, font=("TkDefaultFont", 10, "bold")).pack(side=tk.LEFT)
 
+        ttk.Button(top, text="Close Review", command=self.close).pack(side=tk.RIGHT, padx=4)
+
         ttk.Button(
             top,
             text="Remove Selected Pair & Recalibrate",
             command=self.remove_selected_pair,
         ).pack(side=tk.RIGHT, padx=4)
 
-        ttk.Button(top, text="Close Review", command=self.close).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(
+            top,
+            text="Discard Above Threshold",
+            command=self._on_discard_above_threshold,
+        ).pack(side=tk.RIGHT, padx=4)
+
+        ttk.Spinbox(
+            top,
+            from_=MIN_ERROR_THRESHOLD_PX,
+            to=MAX_ERROR_THRESHOLD_PX,
+            increment=0.1,
+            textvariable=self.app.error_threshold_var,
+            width=5,
+            command=self.app.sync_error_threshold_widget,
+        ).pack(side=tk.RIGHT, padx=(0, 4))
+
+        ttk.Label(top, text="Max Err (0.5–5 px):").pack(side=tk.RIGHT, padx=(10, 2))
 
         legend = ttk.Label(
             top,
             text="Axes: Red=X, Green=Y, Blue=Z | Cyan ring = Top-Left Origin (idx 0)",
         )
-        legend.pack(side=tk.RIGHT, padx=16)
+        legend.pack(side=tk.RIGHT, padx=12)
 
         body = ttk.PanedWindow(self.win, orient=tk.HORIZONTAL)
         body.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
@@ -178,7 +213,7 @@ class CalibrationReviewWindow:
         list_scroll = ttk.Scrollbar(list_frame, orient=tk.VERTICAL)
         self.pair_listbox = tk.Listbox(
             list_frame,
-            width=36,
+            width=40,
             exportselection=False,
             yscrollcommand=list_scroll.set,
             font=("Consolas", 9),
@@ -212,11 +247,21 @@ class CalibrationReviewWindow:
 
         self.win.bind("<Configure>", lambda _e: self._render_selected_pair())
 
+    def _on_discard_above_threshold(self):
+        self.app.discard_pairs_above_threshold(parent=self.win)
+        self.refresh_list(keep_index=self.selected_idx)
+
     def refresh_list(self, keep_index: int = 0):
         self.pair_listbox.delete(0, tk.END)
         records = self.app.calib_records
+        threshold = self.app.get_error_threshold()
         for i, rec in enumerate(records):
-            err_str = f"{rec['pair_rms_px']:.3f} px" if rec.get("pair_rms_px") is not None else "--"
+            err_val = rec.get("pair_rms_px")
+            if err_val is not None:
+                flag = " [OVER]" if err_val > threshold else ""
+                err_str = f"{err_val:.3f} px{flag}"
+            else:
+                err_str = "--"
             name = os.path.basename(rec["left_path"])
             self.pair_listbox.insert(tk.END, f"#{i + 1:02d} | {name} | err: {err_str}")
 
@@ -319,10 +364,10 @@ class CalibrationReviewWindow:
         records = self.app.calib_records
         if not records:
             return
-        if len(records) <= 4:
+        if len(records) <= MIN_CALIBRATION_PAIRS:
             messagebox.showwarning(
                 "Minimum Pairs Required",
-                "At least 4 calibration pairs are required to compute stereo calibration.",
+                f"At least {MIN_CALIBRATION_PAIRS} calibration pairs are required to compute stereo calibration.",
                 parent=self.win,
             )
             return
@@ -390,6 +435,7 @@ class StereoCameraApp:
                 data.update(loaded)
             except Exception as exc:
                 print(f"Warning: failed to load {SETTINGS_FILE}: {exc}")
+        data["max_pair_error_px"] = _clamp_error_threshold(float(data.get("max_pair_error_px", 1.5)))
         return data
 
     def save_settings(self):
@@ -411,6 +457,20 @@ class StereoCameraApp:
             except Exception:
                 return None
         return None
+
+    def get_error_threshold(self) -> float:
+        try:
+            raw = float(self.error_threshold_var.get())
+        except (tk.TclError, ValueError, TypeError):
+            raw = float(self.settings.get("max_pair_error_px", 1.5))
+        return _clamp_error_threshold(raw)
+
+    def sync_error_threshold_widget(self):
+        clamped = self.get_error_threshold()
+        self.error_threshold_var.set(round(clamped, 3))
+        self.settings["max_pair_error_px"] = clamped
+        if self.review_window is not None and self.review_window.win.winfo_exists():
+            self.review_window.refresh_list(keep_index=self.review_window.selected_idx)
 
     def _start_loading_existing_images(self, open_review_when_done: bool = False, on_done=None):
         """Load saved stereo calibration image pairs in a background thread so the UI never freezes."""
@@ -550,7 +610,7 @@ class StereoCameraApp:
         if on_done:
             on_done()
 
-    def _compute_per_pair_errors_from_params(self, params: dict):
+    def _compute_per_pair_errors_from_params(self, params: dict) -> bool:
         """Estimate per-pair RMS using solvePnP and existing intrinsics without re-solving stereo."""
         try:
             mtx_l = np.array(params["camera_matrix_left"], dtype=np.float64)
@@ -558,8 +618,9 @@ class StereoCameraApp:
             mtx_r = np.array(params["camera_matrix_right"], dtype=np.float64)
             dist_r = np.array(params["dist_coeffs_right"], dtype=np.float64)
         except Exception:
-            return
+            return False
 
+        computed_any = False
         for rec in self.calib_records:
             objp = rec["objp"]
             cl = rec["corners_left"]
@@ -572,12 +633,27 @@ class StereoCameraApp:
                 err_l = cv2.norm(cl, proj_l, cv2.NORM_L2) / np.sqrt(len(objp))
                 err_r = cv2.norm(cr, proj_r, cv2.NORM_L2) / np.sqrt(len(objp))
                 rec["pair_rms_px"] = float(np.sqrt(0.5 * (err_l ** 2 + err_r ** 2)))
+                computed_any = True
+        return computed_any
+
+    def _ensure_pair_errors_available(self) -> bool:
+        """Make sure every record has a `pair_rms_px` value before filtering by threshold."""
+        if not self.calib_records:
+            return False
+        if self.calib_params is not None:
+            self._compute_per_pair_errors_from_params(self.calib_params)
+        if all(r.get("pair_rms_px") is not None for r in self.calib_records):
+            return True
+        if len(self.calib_records) >= MIN_CALIBRATION_PAIRS and self.image_size is not None:
+            return self._run_stereo_calibration_solve()
+        return False
 
     # ------------------------------------------------------------------
     # UI Construction
     # ------------------------------------------------------------------
     def _build_ui(self):
         self.status_var = tk.StringVar(value="Initializing...")
+        self.error_threshold_var = tk.DoubleVar(value=DEFAULT_SETTINGS["max_pair_error_px"])
 
         top_bar = ttk.Frame(self.root, padding=8)
         top_bar.pack(fill=tk.X)
@@ -698,7 +774,7 @@ class StereoCameraApp:
             row=1, column=8, padx=4, pady=(6, 0)
         )
 
-        certainty_frame = ttk.LabelFrame(self.root, text="Calibration Certainty & Status", padding=6)
+        certainty_frame = ttk.LabelFrame(self.root, text="Calibration Certainty, Error Filter & Status", padding=6)
         certainty_frame.pack(fill=tk.X, padx=8, pady=(0, 6))
 
         self.certainty_bar = ttk.Progressbar(certainty_frame, orient=tk.HORIZONTAL, length=240, maximum=100)
@@ -706,6 +782,25 @@ class StereoCameraApp:
 
         self.certainty_label_var = tk.StringVar(value="Certainty: -- (0 pairs captured)")
         ttk.Label(certainty_frame, textvariable=self.certainty_label_var).pack(side=tk.LEFT)
+
+        self.discard_btn = ttk.Button(
+            certainty_frame,
+            text="Discard Above Threshold",
+            command=lambda: self.discard_pairs_above_threshold(parent=self.root),
+        )
+        self.discard_btn.pack(side=tk.RIGHT, padx=(4, 0))
+
+        ttk.Spinbox(
+            certainty_frame,
+            from_=MIN_ERROR_THRESHOLD_PX,
+            to=MAX_ERROR_THRESHOLD_PX,
+            increment=0.1,
+            textvariable=self.error_threshold_var,
+            width=5,
+            command=self.sync_error_threshold_widget,
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+
+        ttk.Label(certainty_frame, text="Max Err (0.5–5 px):").pack(side=tk.RIGHT, padx=(0, 4))
 
         main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         main_pane.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 6))
@@ -758,6 +853,7 @@ class StereoCameraApp:
         self.cols_var.set(self.settings["checkerboard_cols"])
         self.rows_var.set(self.settings["checkerboard_rows"])
         self.sq_size_var.set(self.settings["square_size_mm"])
+        self.error_threshold_var.set(_clamp_error_threshold(float(self.settings.get("max_pair_error_px", 1.5))))
 
     def _sync_widgets_to_settings(self):
         self.settings["left_camera_index"] = int(self.left_cam_var.get())
@@ -773,6 +869,7 @@ class StereoCameraApp:
         self.settings["checkerboard_cols"] = int(self.cols_var.get())
         self.settings["checkerboard_rows"] = int(self.rows_var.get())
         self.settings["square_size_mm"] = float(self.sq_size_var.get())
+        self.settings["max_pair_error_px"] = self.get_error_threshold()
 
     # ------------------------------------------------------------------
     # Camera Management & Auto-Reconnect
@@ -962,10 +1059,10 @@ class StereoCameraApp:
         self.certainty_label_var.set(f"Certainty: {clamped:.1f}% — {note}")
 
     def _run_stereo_calibration_solve(self) -> bool:
-        if len(self.calib_records) < 4:
+        if len(self.calib_records) < MIN_CALIBRATION_PAIRS:
             messagebox.showwarning(
                 "Not Enough Samples",
-                f"Capture at least 4 checkerboard pairs first (currently {len(self.calib_records)}).",
+                f"Capture at least {MIN_CALIBRATION_PAIRS} checkerboard pairs first (currently {len(self.calib_records)}).",
             )
             return False
         if self.image_size is None:
@@ -1089,19 +1186,86 @@ class StereoCameraApp:
             return
         self._open_review_window_direct()
 
-    def remove_calibration_pair_and_recompute(self, idx: int):
-        if idx < 0 or idx >= len(self.calib_records):
-            return
-        removed = self.calib_records.pop(idx)
+    def _delete_record_files(self, record: dict):
         for path_key in ("left_path", "right_path"):
-            p = removed.get(path_key)
+            p = record.get(path_key)
             if p and os.path.exists(p):
                 try:
                     os.remove(p)
                 except Exception:
                     pass
 
+    def remove_calibration_pair_and_recompute(self, idx: int):
+        if idx < 0 or idx >= len(self.calib_records):
+            return
+        removed = self.calib_records.pop(idx)
+        self._delete_record_files(removed)
         self._run_stereo_calibration_solve()
+
+    def discard_pairs_above_threshold(self, parent: Optional[tk.Misc] = None):
+        """Discard image pairs with error above the clamped [0.5, 5.0] px threshold and recompute."""
+        dlg_parent = parent if parent is not None else self.root
+        if self._loading_images:
+            messagebox.showinfo("Loading Images", "Please wait for saved calibration images to finish loading.", parent=dlg_parent)
+            return
+
+        threshold = self.get_error_threshold()
+        self.error_threshold_var.set(round(threshold, 3))
+        self.settings["max_pair_error_px"] = threshold
+
+        if not self.calib_records:
+            messagebox.showinfo("No Pairs", "There are no calibration pairs to filter.", parent=dlg_parent)
+            return
+
+        if not self._ensure_pair_errors_available():
+            messagebox.showwarning(
+                "Error Unavailable",
+                f"Need at least {MIN_CALIBRATION_PAIRS} valid pairs to compute reprojection errors.",
+                parent=dlg_parent,
+            )
+            return
+
+        bad_indices = [
+            i for i, rec in enumerate(self.calib_records)
+            if rec.get("pair_rms_px") is not None and float(rec["pair_rms_px"]) > threshold
+        ]
+
+        if not bad_indices:
+            self.status_var.set(f"No pairs exceeded the {threshold:.2f} px error threshold.")
+            messagebox.showinfo(
+                "No Bad Pairs Found",
+                f"All {len(self.calib_records)} pairs have error ≤ {threshold:.2f} px.",
+                parent=dlg_parent,
+            )
+            return
+
+        keep_count = len(self.calib_records) - len(bad_indices)
+        if keep_count < MIN_CALIBRATION_PAIRS:
+            max_removable = max(0, len(self.calib_records) - MIN_CALIBRATION_PAIRS)
+            messagebox.showwarning(
+                "Minimum Pairs Required",
+                f"{len(bad_indices)} pair(s) exceed {threshold:.2f} px, but at least {MIN_CALIBRATION_PAIRS} "
+                f"pairs must remain (only {max_removable} can be removed). "
+                "Raise the threshold or capture more pairs first.",
+                parent=dlg_parent,
+            )
+            return
+
+        for idx in sorted(bad_indices, reverse=True):
+            removed = self.calib_records.pop(idx)
+            self._delete_record_files(removed)
+
+        if not self.calib_records:
+            self.review_pairs_btn.config(state=tk.DISABLED)
+
+        self._run_stereo_calibration_solve()
+
+        if self.review_window is not None and self.review_window.win.winfo_exists():
+            self.review_window.refresh_list(keep_index=0)
+
+        self.status_var.set(
+            f"Discarded {len(bad_indices)} pair(s) with error > {threshold:.2f} px ({len(self.calib_records)} remaining)."
+        )
 
     def _prepare_rectification_maps(self, params: dict):
         w = int(params["image_width"])

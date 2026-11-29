@@ -1,5 +1,9 @@
-import json
 import os
+
+# Must run before cv2 is imported anywhere (MSMF hardware transforms stall camera open/negotiation)
+os.environ["OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"] = "0"
+
+import json
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Dict, List, Optional, Tuple
@@ -21,7 +25,7 @@ ARUCO_BOARD_IMAGE_FILE = "./projector_aruco_board.png"
 DEFAULT_CAM_SETTINGS = {
     "left_camera_index": 0,
     "right_camera_index": 1,
-    "resolution": "1280x720",
+    "resolution": "1280x860",
     "fps": 30,
     "focus": 0,
     "autofocus": False,

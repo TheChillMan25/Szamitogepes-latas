@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-CAMERA_ID = 3
+CAMERA_ID = 1
 
 
 def decode_fourcc(val: float) -> str:
